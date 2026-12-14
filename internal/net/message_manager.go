@@ -234,7 +234,7 @@ func (ms *peerMessageSender) SendMessage(ctx context.Context, pmes *pb.Message) 
 			return err
 		}
 
-		if err := ms.writeMsg(pmes); err != nil {
+		if err := ms.writeMsg(ctx, pmes); err != nil {
 			_ = ms.s.Reset()
 			ms.s = nil
 
@@ -271,7 +271,7 @@ func (ms *peerMessageSender) SendRequest(ctx context.Context, pmes *pb.Message) 
 			return nil, err
 		}
 
-		if err := ms.writeMsg(pmes); err != nil {
+		if err := ms.writeMsg(ctx, pmes); err != nil {
 			_ = ms.s.Reset()
 			ms.s = nil
 
@@ -313,7 +313,13 @@ func (ms *peerMessageSender) SendRequest(ctx context.Context, pmes *pb.Message) 
 	}
 }
 
-func (ms *peerMessageSender) writeMsg(pmes *pb.Message) error {
+func (ms *peerMessageSender) writeMsg(ctx context.Context, pmes *pb.Message) error {
+	// A peer that keeps its connection open but stops reading would otherwise
+	// block the write forever. Without a ctx deadline this clears any earlier one.
+	deadline, _ := ctx.Deadline()
+	if err := ms.s.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
 	return WriteMsg(ms.s, pmes)
 }
 

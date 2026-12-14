@@ -2,7 +2,9 @@ package net
 
 import (
 	"bytes"
+	"context"
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -77,4 +79,52 @@ func TestSendRequestRejectsTooManyPeerEntries(t *testing.T) {
 	sender := NewMessageSenderImpl(client, []protocol.ID{protoID})
 	_, err := sender.SendRequest(ctx, server.ID(), pb.NewMessage(pb.Message_FIND_NODE, []byte("key"), 0))
 	require.ErrorIs(t, err, pb.ErrTooManyPeerEntries)
+}
+
+// TestSendMessageStalledPeer checks that a peer that accepts our stream but
+// never reads from it doesn't block a send past its context deadline.
+func TestSendMessageStalledPeer(t *testing.T) {
+	const protoID = protocol.ID("/test/kad/1.0.0")
+
+	for name, opt := range map[string]swarmt.Option{
+		"tcp":  swarmt.OptDisableQUIC,
+		"quic": swarmt.OptDisableTCP,
+	} {
+		t.Run(name, func(t *testing.T) {
+			newHost := func() *bhost.BasicHost {
+				h, err := bhost.NewHost(swarmt.GenSwarm(t, opt, swarmt.OptDisableReuseport), new(bhost.HostOpts))
+				require.NoError(t, err)
+				h.Start()
+				t.Cleanup(func() { _ = h.Close() })
+				return h
+			}
+			client, stalled := newHost(), newHost()
+
+			release := make(chan struct{})
+			defer close(release)
+			stalled.SetStreamHandler(protoID, func(network.Stream) { <-release })
+			require.NoError(t, client.Connect(t.Context(), peer.AddrInfo{ID: stalled.ID(), Addrs: stalled.Addrs()}))
+
+			sender := NewMessageSenderImpl(client, []protocol.ID{protoID})
+			msg := pb.NewMessage(pb.Message_ADD_PROVIDER, make([]byte, 64<<10), 0)
+
+			// Sends succeed until the stream's flow control window is full.
+			for range 1000 {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- sender.SendMessage(ctx, stalled.ID(), msg) }()
+
+				select {
+				case err := <-done:
+					if err != nil {
+						return
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("send still blocked long after its deadline")
+				}
+			}
+			t.Fatal("sends to a peer that never reads kept succeeding")
+		})
+	}
 }
